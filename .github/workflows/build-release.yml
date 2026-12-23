@@ -47,13 +47,35 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        run: |
+          set -eux
+          if [ -d /usr/local/lib/android/sdk ]; then
+            echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> "$GITHUB_ENV"
+            SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          else
+            mkdir -p /opt/android-sdk/cmdline-tools
+            curl -sSL --retry 5 -o /tmp/cmdtools.zip \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q /tmp/cmdtools.zip -d /opt/android-sdk/cmdline-tools
+            mv /opt/android-sdk/cmdline-tools/cmdline-tools /opt/android-sdk/cmdline-tools/latest
+            echo "ANDROID_HOME=/opt/android-sdk" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=/opt/android-sdk" >> "$GITHUB_ENV"
+            echo "/opt/android-sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+            SDK=/opt/android-sdk
+          fi
+          echo "sdk.dir=$SDK" > local.properties
+          ls -d "$SDK/cmdline-tools/"* || true
 
       - name: Install SDK platform + build-tools
         run: |
           set -eux
-          sdkmanager --install "platforms;android-37" "build-tools;37.0.0" "platform-tools"
-          yes | sdkmanager --licenses > /dev/null || true
+          SDK="${ANDROID_HOME}"
+          SDKM="$(command -v sdkmanager || find "$SDK/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | head -1)"
+          echo "sdkmanager=$SDKM"
+          yes | "$SDKM" --sdk_root="$SDK" --licenses > /dev/null || true
+          "$SDKM" --sdk_root="$SDK" --install "platforms;android-37" "build-tools;37.0.0" "platform-tools"
+          ls "$SDK/platforms" "$SDK/build-tools"
 
       - name: Fetch prebuilt native libs from upstream release
         run: |
