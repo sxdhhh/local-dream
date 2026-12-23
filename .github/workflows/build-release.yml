@@ -1,0 +1,153 @@
+name: Build R8 Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (empty = v<versionName>-r8)"
+        required: false
+        default: ""
+      upstream_tag:
+        description: "Upstream release tag that supplies prebuilt native libraries"
+        required: false
+        default: "v3.0.0-alpha.9"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: r8-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_VERSION: "3.0.0-alpha.9"
+  UPSTREAM_REPO: "xororz/local-dream"
+  UPSTREAM_APK: "LocalDream_armv8a_3.0.0-alpha.9.apk"
+  UPSTREAM_SHA256: "21458355cfaac85bdd423ea255534c0f789eceae4e76d3117597f0f2ab9744e9"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK platform + build-tools
+        run: |
+          set -eux
+          sdkmanager --install "platforms;android-37" "build-tools;37.0.0" "platform-tools"
+          yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Fetch prebuilt native libs from upstream release
+        run: |
+          set -eux
+          curl -sSL --retry 5 --retry-delay 3 -o "$RUNNER_TEMP/upstream.apk" \
+            "https://github.com/${UPSTREAM_REPO}/releases/download/${{ github.event.inputs.upstream_tag || 'v3.0.0-alpha.9' }}/${UPSTREAM_APK}"
+          echo "${UPSTREAM_SHA256}  $RUNNER_TEMP/upstream.apk" | sha256sum -c -
+          python3 .github/scripts/inject_native.py "$RUNNER_TEMP/upstream.apk" "$GITHUB_WORKSPACE"
+          ls -l app/src/main/jniLibs/arm64-v8a
+          ls -l app/src/main/assets/qnnlibs | head -5
+
+      - name: Prepare signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eux
+          KS="$GITHUB_WORKSPACE/keystore.jks"
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            echo "KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${KEY_ALIAS}"         >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${KEY_PASSWORD}"   >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v -keystore "$KS" -alias localdream \
+              -keyalg RSA -keysize 4096 -validity 10000 \
+              -storepass localdream -keypass localdream \
+              -dname "CN=LocalDream, OU=Release, O=local-dream, C=CN" > /dev/null
+            echo "KEYSTORE_PASSWORD=localdream" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=localdream"         >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=localdream"      >> "$GITHUB_ENV"
+          fi
+          echo "KEYSTORE_PATH=$KS" >> "$GITHUB_ENV"
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Assemble R8 release APK
+        run: |
+          set -eux
+          ./gradlew :app:assembleBasicRelease --no-daemon --console=plain --stacktrace \
+            -PRELEASE_STORE_FILE="$KEYSTORE_PATH" \
+            -PRELEASE_STORE_PASSWORD="$KEYSTORE_PASSWORD" \
+            -PRELEASE_KEY_ALIAS="$KEY_ALIAS" \
+            -PRELEASE_KEY_PASSWORD="$KEY_PASSWORD"
+
+      - name: Verify APK (minify + native payload)
+        run: |
+          set -eux
+          APK=$(find app/build/outputs/apk/basic/release -name '*.apk' | head -1)
+          echo "APK=$APK"
+          python3 - "$APK" <<'PY'
+          import sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          names = z.namelist()
+          need = ["lib/arm64-v8a/libstable_diffusion_core.so",
+                  "lib/arm64-v8a/libdit_engine.so",
+                  "assets/qnnlibs/libQnnHtp.so",
+                  "assets/qnnlibs/libQnnSystem.so",
+                  "assets/ditlibs/libggml-htp-v73.so"]
+          missing = [n for n in need if n not in names]
+          print("entries:", len(names), "missing:", missing)
+          print("dex:", [n for n in names if n.endswith(".dex")])
+          sys.exit(1 if missing else 0)
+          PY
+          mkdir -p dist
+          cp "$APK" "dist/LocalDream_armv8a_${APP_VERSION}-r8.apk"
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalDream-r8-apk
+          path: dist/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eux
+          TAG="${{ github.event.inputs.tag }}"
+          [ -n "$TAG" ] || TAG="v${APP_VERSION}-r8"
+          NOTES=$(cat <<EOF
+          Local Dream ${APP_VERSION} · R8 加固构建
+
+          - R8 full mode：\`-repackageclasses\`、\`-allowaccessmodification\`、\`-overloadaggressively\`、5 轮优化
+          - 资源压缩 + 代码压缩，源文件名重命名（行号保留）
+          - 保留 Room / Cropify / 枚举 / 组件的反射必需成员
+          - 原生库（libstable_diffusion_core.so、libdit_engine.so、QNN、DiT skels）取自上游 ${APP_VERSION} 官方发布包
+          EOF
+          )
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/LocalDream_armv8a_${APP_VERSION}-r8.apk dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/LocalDream_armv8a_${APP_VERSION}-r8.apk dist/SHA256SUMS.txt \
+              --title "Local Dream ${APP_VERSION} (R8)" --notes "$NOTES"
+          fi
