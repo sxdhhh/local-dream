@@ -74,7 +74,7 @@ jobs:
           SDKM="$(command -v sdkmanager || find "$SDK/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | head -1)"
           echo "sdkmanager=$SDKM"
           yes | "$SDKM" --sdk_root="$SDK" --licenses > /dev/null || true
-          "$SDKM" --sdk_root="$SDK" --install "platforms;android-37" "build-tools;37.0.0" "platform-tools"
+          "$SDKM" --sdk_root="$SDK" --install "platforms;android-37.0" "build-tools;37.0.0" "platform-tools"
           ls "$SDK/platforms" "$SDK/build-tools"
 
       - name: Fetch prebuilt native libs from upstream release
